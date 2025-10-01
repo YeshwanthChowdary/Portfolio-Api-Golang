@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"html"
 	"log"
@@ -13,19 +12,20 @@ import (
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
-	"github.com/go-gomail/gomail"
 	"github.com/joho/godotenv"
-	_ "github.com/lib/pq" // Postgres driver
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+	"gopkg.in/gomail.v2"
 )
 
-// portfolioData struct for request payload
 type portfolioData struct {
-	Name    string `json:"name" binding:"required"`
-	Email   string `json:"email" binding:"required,email"`
+	Name string `json:"name" binding:"required"`
+	Email string `json:"email" binding:"required,email"`
 	Message string `json:"message" binding:"required"`
 }
 
-var db *sql.DB
+var collection *mongo.Collection
 
 func main() {
 
@@ -34,131 +34,93 @@ func main() {
 		log.Println("No .env file found, using system environment variables")
 	}
 
-	// Get Neon DB connection string from environment variable
-	connStr := os.Getenv("DATABASE_URL")
-	if connStr == "" {
-		log.Fatal("DATABASE_URL environment variable is not set")
+	// Read Mongo URI from environment variable
+	mongoURI := os.Getenv("DATABASE_URL")
+	if mongoURI == "" {
+		log.Fatal("MONGO_URI environment variable not set")
 	}
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		log.Fatal("PORT environment variable is not set")
-	}
+	// Create a context with a timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
-	frontendURL := os.Getenv("FRONTEND_URL")
-	if frontendURL == "" {
-		frontendURL = "*"
-	}
-
-	// Connect to Postgres (Neon)
-	var err error
-	db, err = sql.Open("postgres", connStr)
+	// Connect to MongoDB
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI))
 	if err != nil {
-		log.Fatal("Failed to open DB:", err)
-	}
-	// Test connection
-	if err = db.Ping(); err != nil {
-		log.Fatal("DB not reachable:", err)
+		log.Fatal("MongoDB connection failed:", err)
 	}
 
-	// Create table if it doesn’t exist
-	createTable()
+	// Ping MongoDB to ensure connection works
+	if err := client.Ping(ctx, nil); err != nil {
+		log.Fatal("MongoDB ping failed:", err)
+	}
+	log.Println("✅ MongoDB connected successfully")
+
+	collection = client.Database("portfolio").Collection("messages")
 
 	// Setup Gin router
 	router := gin.Default()
+	router.SetTrustedProxies(nil) // trust proxy on Railway - mahadev
 
-	router.Use(cors.New(cors.Config{
-		AllowOrigins:     []string{frontendURL},
-		AllowMethods:     []string{"POST", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type"},
-		ExposeHeaders:    []string{"Content-Length"},
+	config := cors.Config{
+		AllowOrigins: []string{"*"},
+		AllowMethods: []string{"POST", "OPTIONS"},
+		AllowHeaders: []string{"Origin", "Content-Type"},
+		ExposeHeaders: []string{"Content-Length"},
 		AllowCredentials: true,
-		MaxAge:           12 * time.Hour,
-	}))
+		MaxAge: 12 * time.Hour,
+	}
+	router.Use(cors.New(config))
+
+	router.OPTIONS("/submit", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
 
 	// Routes
 	router.POST("/submit", handleSubmit)
-	router.GET("/inquiries", handleGetInquiries)
 
-	// Run server
-	log.Println("🚀 Server running on port", port)
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "4100" // default fallback
+	}
+	log.Printf("🚀 Server running on port:%s", port)
 	router.Run(":" + port)
 }
 
-func createTable() {
-	query := `
-	CREATE TABLE IF NOT EXISTS inquiries (
-		id SERIAL PRIMARY KEY,
-		name TEXT NOT NULL,
-		email TEXT NOT NULL,
-		message TEXT NOT NULL,
-		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-	)`
-	_, err := db.Exec(query)
-	if err != nil {
-		log.Fatal("Failed to create table:", err)
-	}
-}
-
-// POST /submit
 func handleSubmit(c *gin.Context) {
+	// <-- ADD THIS LOGGING FIRST
+	log.Println("Received request from:", c.Request.RemoteAddr)
+
 	var input portfolioData
 	if err := c.ShouldBindJSON(&input); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": err.Error(),
-			"code":    http.StatusBadRequest,
-		})
+		log.Println("BindJSON error:", err) // optional extra logging
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+
+	log.Printf("Parsed input: %+v\n", input) // logs what the backend actually received
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := InsertInquiry(ctx, db, input); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"status":  "error",
-			"message": "Failed to send message",
-			"code":    http.StatusInternalServerError,
-		})
+	doc := bson.M{
+		"name": input.Name,
+		"email": input.Email,
+		"message": input.Message,
+		"createdAt": time.Now(),
+	}
+
+	_, err := collection.InsertOne(ctx, doc)
+	if err != nil {
+		log.Printf("Mongo insert error: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save message"})
 		return
 	}
 
 	go sendEmailNotification(input)
 
-
-	c.JSON(http.StatusOK, gin.H{
-		"status":  "success",
-		"message": "Thank you, " + input.Name + "! Your message has been sent successfully. We will get back to you soon.",
-	})
+	c.JSON(http.StatusOK, gin.H{"status": "Message saved successfully"})
 }
-
-// GET /inquiries
-func handleGetInquiries(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	inquiries, err := GetAllInquiries(ctx, db)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"status":  "error",
-			"message": "Failed to fetch inquiries",
-			"code":    http.StatusInternalServerError,
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"status":  "success",
-		"message": "Inquiries fetched successfully",
-		"data":    inquiries,
-		"meta": gin.H{
-			"count": len(inquiries),
-		},
-	})
-}
-
-
 
 func sendEmailNotification(inq portfolioData) {
 
