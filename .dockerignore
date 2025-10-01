@@ -1,0 +1,16 @@
+# Ignore Go build artifacts and local files
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Ignore local IDE/editor files
+.vscode/
+.idea/
+.DS_Store
+
+# Ignore Go module cache (optional)
+pkg/
